@@ -421,9 +421,9 @@ fn context_window_source_label(source: ContextWindowSource) -> &'static str {
     }
 }
 
-/// Chooses the narrowest sensible workspace label that fits `budget`: the
-/// full path when it fits, otherwise the fish-style abbreviated form,
-/// otherwise the abbreviated form center-truncated.
+/// Chooses the most specific workspace label that fits `budget`: the full
+/// path when it fits, otherwise the fish-style abbreviated form, otherwise
+/// the abbreviated form center-truncated.
 fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
     if display_width(raw) <= budget {
         return raw.to_owned();
@@ -439,7 +439,7 @@ fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
 /// collapses to its first character (hidden components keep their leading dot
 /// plus one visible character), and the final component is never shortened.
 /// With home `/home/alice`: `/home/alice/WorkSpace/merry` -> `~/W/merry`,
-/// `/usr/local/share` -> `/u/l/s`.
+/// `/usr/local/share` -> `/u/l/share`.
 pub(crate) fn abbreviate_workspace(workspace: &Path, home: Option<&Path>) -> String {
     let path = home
         .and_then(|home| workspace.strip_prefix(home).ok())
