@@ -1,12 +1,15 @@
 use crate::config::HeaderItemKind;
 use crate::tui::theme::SemanticColor;
 use merry::events::{ContextWindowSource, SessionUsage};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Component, Path};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const HEADER_BRAND_MARK: &str = crate::tui::glyphs::BRAND_PAW;
-const BRAND_AND_SEPARATORS_WIDTH: usize = 11;
-const MIN_WORKSPACE_WIDTH: usize = 8;
+/// Upper bound on the width reserved for the workspace label before the model
+/// segment claims the remaining header space; sized to cover typical
+/// fish-style abbreviated paths such as `~/W/merry`.
+const MIN_WORKSPACE_WIDTH: usize = 10;
 
 /// A styled segment produced for the configurable top header bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,17 +30,23 @@ pub(crate) struct HeaderLayout {
     pub(crate) model_range: Option<(u16, u16)>,
 }
 
+/// Session content shown by the configurable top header bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeaderInputs<'a> {
+    pub(crate) workspace: &'a Path,
+    /// User home directory used to collapse the workspace path to a
+    /// fish-style `~`-prefixed abbreviation on narrow widths.
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) model: &'a str,
+    pub(crate) usage: Option<&'a SessionUsage>,
+    pub(crate) rate: &'a str,
+    pub(crate) active_run: bool,
+    pub(crate) items: &'a [HeaderItemKind],
+}
+
 /// Builds the configurable header segments with semantic coloring and graceful
 /// narrow-width degradation while tracking the exact clickable model range.
-pub(crate) fn build_header_layout(
-    workspace: &Path,
-    model: &str,
-    usage: Option<&SessionUsage>,
-    rate: &str,
-    active_run: bool,
-    configured_items: &[HeaderItemKind],
-    width: u16,
-) -> HeaderLayout {
+pub(crate) fn build_header_layout(inputs: &HeaderInputs<'_>, width: u16) -> HeaderLayout {
     let total_width = usize::from(width);
     let outer_pad = if width >= 80 {
         2usize
@@ -49,10 +58,10 @@ pub(crate) fn build_header_layout(
     let inner_width = total_width.saturating_sub(outer_pad.saturating_mul(2));
     let brand_width = display_width(HEADER_BRAND_MARK);
 
-    let items = if configured_items.is_empty() {
+    let items = if inputs.items.is_empty() {
         &HeaderItemKind::DEFAULT_ITEMS[..]
     } else {
-        configured_items
+        inputs.items
     };
 
     let want_workspace = items.contains(&HeaderItemKind::Workspace);
@@ -71,18 +80,29 @@ pub(crate) fn build_header_layout(
         })
         .collect();
 
-    let workspace_raw = workspace.display().to_string();
+    let workspace_raw = inputs.workspace.display().to_string();
+    // The fish-style abbreviated form is the compact fallback on narrow
+    // widths; reserve room for it before the model claims the rest.
+    let workspace_abbrev = abbreviate_workspace(inputs.workspace, inputs.home);
     let min_ws = if want_workspace {
-        display_width(&workspace_raw).min(MIN_WORKSPACE_WIDTH)
+        display_width(&workspace_abbrev).min(MIN_WORKSPACE_WIDTH)
     } else {
         0
     };
-    let model_width = if want_model { display_width(model) } else { 0 };
+    let model_width = if want_model {
+        display_width(inputs.model)
+    } else {
+        0
+    };
 
     // Build candidate telemetry segments in configured order, then drop lower-priority
     // segments on narrow widths so context pressure is always preserved first.
-    let mut telemetry_segments =
-        build_telemetry_segments(usage, rate, active_run, &telemetry_kinds);
+    let mut telemetry_segments = build_telemetry_segments(
+        inputs.usage,
+        inputs.rate,
+        inputs.active_run,
+        &telemetry_kinds,
+    );
     let fixed_left = brand_width
         + if want_workspace { 2 + min_ws } else { 0 }
         + if want_model { 2 + model_width } else { 0 };
@@ -129,18 +149,21 @@ pub(crate) fn build_header_layout(
             let budget = remaining_for_ws_model.saturating_sub(4);
             let reserved_ws = budget.min(min_ws);
             let model_budget = budget.saturating_sub(reserved_ws).min(model_width);
-            let fitted_model = compact_middle(model, model_budget);
+            let fitted_model = compact_middle(inputs.model, model_budget);
             let ws_budget = budget.saturating_sub(display_width(&fitted_model));
-            let fitted_ws = compact_middle(&workspace_raw, ws_budget);
+            let fitted_ws = fit_workspace(&workspace_raw, &workspace_abbrev, ws_budget);
             (Some(fitted_ws), Some(fitted_model))
         }
         (true, false) => {
             let budget = remaining_for_ws_model.saturating_sub(2);
-            (Some(compact_middle(&workspace_raw, budget)), None)
+            (
+                Some(fit_workspace(&workspace_raw, &workspace_abbrev, budget)),
+                None,
+            )
         }
         (false, true) => {
             let budget = remaining_for_ws_model.saturating_sub(2);
-            (None, Some(compact_middle(model, budget)))
+            (None, Some(compact_middle(inputs.model, budget)))
         }
         (false, false) => (None, None),
     };
@@ -321,89 +344,17 @@ fn telemetry_display_width(segments: &[HeaderSegment]) -> usize {
 }
 
 pub(crate) fn format_session_usage_full(usage: Option<&SessionUsage>, rate: &str) -> String {
-    usage
-        .map(|usage| format_session_usage(usage, rate))
-        .unwrap_or_else(|| SessionUsageDisplay::unavailable(rate))
-        .full
+    usage.map_or_else(
+        || format!("usage - · {rate}"),
+        |usage| format_session_usage(usage, rate),
+    )
 }
 
-#[allow(dead_code)]
-pub(crate) fn format_header_status_parts(
-    workspace: &Path,
-    model: &str,
-    usage: Option<&SessionUsage>,
-    rate: &str,
-    width: u16,
-) -> [String; 3] {
-    let workspace = workspace.display().to_string();
-    let usage = usage
-        .map(|usage| format_session_usage(usage, rate))
-        .unwrap_or_else(|| SessionUsageDisplay::unavailable(rate));
-    let width = usize::from(width);
-    let minimum_workspace_width = display_width(&workspace).min(MIN_WORKSPACE_WIDTH);
-    let model_width = display_width(model);
-    let usage = usage
-        .variants()
-        .find(|candidate| {
-            BRAND_AND_SEPARATORS_WIDTH
-                + minimum_workspace_width
-                + model_width
-                + display_width(candidate)
-                <= width
-        })
-        .unwrap_or(usage.minimal.as_str())
-        .to_owned();
-
-    let remaining = width.saturating_sub(BRAND_AND_SEPARATORS_WIDTH + display_width(&usage));
-    let reserved_workspace = remaining.min(minimum_workspace_width);
-    let model_budget = remaining
-        .saturating_sub(reserved_workspace)
-        .min(model_width);
-    let model = compact_middle(model, model_budget);
-    let workspace_budget = remaining.saturating_sub(display_width(&model));
-    let workspace = compact_middle(&workspace, workspace_budget);
-
-    [workspace, model, usage]
-}
-
-struct SessionUsageDisplay {
-    full: String,
-    medium: String,
-    compact: String,
-    minimal: String,
-}
-
-impl SessionUsageDisplay {
-    fn unavailable(rate: &str) -> Self {
-        Self {
-            full: format!("usage - · {rate}"),
-            medium: format!("usage - · {rate}"),
-            compact: format!("usage - · {rate}"),
-            minimal: "usage -".to_owned(),
-        }
-    }
-
-    fn variants(&self) -> impl Iterator<Item = &str> {
-        [
-            self.full.as_str(),
-            self.medium.as_str(),
-            self.compact.as_str(),
-            self.minimal.as_str(),
-        ]
-        .into_iter()
-    }
-}
-
-fn format_session_usage(usage: &SessionUsage, rate: &str) -> SessionUsageDisplay {
+fn format_session_usage(usage: &SessionUsage, rate: &str) -> String {
     let minimal = format_context_pressure(usage);
-    let compact = format!("{minimal} · {rate}");
     let cache = format_cache_ratio(usage.last.input_tokens(), usage.last.cached_input_tokens());
-    let medium = cache.as_ref().map_or_else(
-        || compact.clone(),
-        |cache| format!("{minimal} · {cache} · {rate}"),
-    );
 
-    let mut context_parts = vec![minimal.clone()];
+    let mut context_parts = vec![minimal];
     if let Some(context) = usage.context {
         context_parts.push(format!(
             "win {} {}",
@@ -414,20 +365,13 @@ fn format_session_usage(usage: &SessionUsage, rate: &str) -> SessionUsageDisplay
     if let Some(cache) = cache {
         context_parts.push(cache);
     }
-    let full = format!(
+    format!(
         "{} | last in {} out {} | total {} tok | {rate}",
         context_parts.join(" · "),
         format_token_count(usage.last.input_tokens()),
         format_token_count(usage.last.output_tokens()),
         format_token_count(usage.total.total_tokens())
-    );
-
-    SessionUsageDisplay {
-        full,
-        medium,
-        compact,
-        minimal,
-    }
+    )
 }
 
 fn format_context_pressure(usage: &SessionUsage) -> String {
@@ -475,6 +419,78 @@ fn context_window_source_label(source: ContextWindowSource) -> &'static str {
         ContextWindowSource::BundledCatalog => "catalog",
         ContextWindowSource::Fallback => "fallback",
     }
+}
+
+/// Chooses the narrowest sensible workspace label that fits `budget`: the
+/// full path when it fits, otherwise the fish-style abbreviated form,
+/// otherwise the abbreviated form center-truncated.
+fn fit_workspace(raw: &str, abbreviated: &str, budget: usize) -> String {
+    if display_width(raw) <= budget {
+        return raw.to_owned();
+    }
+    if display_width(abbreviated) <= budget {
+        return abbreviated.to_owned();
+    }
+    compact_middle(abbreviated, budget)
+}
+
+/// Renders a fish-style compact display form of `workspace`: the home
+/// directory collapses to `~`, every directory component except the last
+/// collapses to its first character (hidden components keep their leading dot
+/// plus one visible character), and the final component is never shortened.
+/// With home `/home/alice`: `/home/alice/WorkSpace/merry` -> `~/W/merry`,
+/// `/usr/local/share` -> `/u/l/s`.
+pub(crate) fn abbreviate_workspace(workspace: &Path, home: Option<&Path>) -> String {
+    let path = home
+        .and_then(|home| workspace.strip_prefix(home).ok())
+        .map_or_else(|| workspace.to_path_buf(), |rest| Path::new("~").join(rest));
+
+    let components: Vec<_> = path.components().collect();
+    let last_normal = components
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)));
+    let mut out = String::new();
+    let mut needs_separator = false;
+    for (index, component) in components.iter().enumerate() {
+        let text: String = match component {
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy());
+                needs_separator = true;
+                continue;
+            }
+            Component::RootDir => {
+                out.push('/');
+                needs_separator = false;
+                continue;
+            }
+            Component::CurDir => ".".to_owned(),
+            Component::ParentDir => "..".to_owned(),
+            Component::Normal(name) if Some(index) == last_normal => {
+                name.to_string_lossy().into_owned()
+            }
+            Component::Normal(name) => abbreviate_component(name),
+        };
+        if needs_separator {
+            out.push('/');
+        }
+        out.push_str(&text);
+        needs_separator = true;
+    }
+    if out.is_empty() {
+        return path.display().to_string();
+    }
+    out
+}
+
+/// Collapses a directory component to its first character, keeping the dot
+/// plus one visible character for hidden directories (`.config` -> `.c`).
+fn abbreviate_component(name: &OsStr) -> String {
+    let text = name.to_string_lossy();
+    let mut abbreviated: String = text.chars().take(1).collect();
+    if abbreviated == "." {
+        abbreviated.extend(text.chars().skip(1).take(1));
+    }
+    abbreviated
 }
 
 fn compact_middle(value: &str, max_width: usize) -> String {

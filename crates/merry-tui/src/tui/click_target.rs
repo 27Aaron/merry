@@ -257,12 +257,15 @@ pub(crate) fn header_model_rect(region: Rect, state: &TuiState) -> Option<Rect> 
     let model = state.model_display_label();
     let rate = state.output_rate_label();
     let layout = crate::tui::status::build_header_layout(
-        state.workspace_root(),
-        &model,
-        state.usage(),
-        &rate,
-        state.is_active_run(),
-        state.header_items(),
+        &crate::tui::status::HeaderInputs {
+            workspace: state.workspace_root(),
+            home: merry::paths::user_home_dir().as_deref(),
+            model: &model,
+            usage: state.usage(),
+            rate: &rate,
+            active_run: state.is_active_run(),
+            items: state.header_items(),
+        },
         region.width,
     );
     let (offset, width) = layout.model_range?;
